@@ -77,6 +77,7 @@ THEMES = {
     "Warm rose": dict(bg="#FFF8F6", panel="#FFFFFF", border="#EBD6D1", text="#3D2528", muted="#6B4D50", accent="#A33D62"),
 }
 TONES = ["Warm and curious", "Brief and professional", "Event follow-up"]
+REGISTRATION_SCOPES = ["Life & Fixed Products Only", "Life, Fixed & Securities-Registered"]
 DEFAULT = {
     "display_name": "Melissa Millan",
     "title": "Financial Professional",
@@ -89,6 +90,7 @@ DEFAULT = {
     "tone": "Warm and curious",
     "language": "English",
     "licensed_states": ["FL"],
+    "registration_scope": "Life & Fixed Products Only",
     "modules": MODULES.copy(),
     "bookmarks": [
         {"label": "Seminole County Chamber", "url": "https://business.seminolebusiness.org/events/"},
@@ -115,7 +117,7 @@ def validate_profile(data):
             p[key] = data[key].strip()[:120]
     if not p["display_name"]:
         p["display_name"] = DEFAULT["display_name"]
-    for key, options in (("theme", THEMES), ("home_city", CITIES), ("tone", TONES), ("language", ["English", "Spanish"])):
+    for key, options in (("theme", THEMES), ("home_city", CITIES), ("tone", TONES), ("language", ["English", "Spanish"]), ("registration_scope", REGISTRATION_SCOPES)):
         if key in data:
             if data[key] not in options:
                 raise ValueError(f"Invalid {key}.")
