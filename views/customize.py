@@ -71,6 +71,9 @@ def render():
         licensed = st.multiselect("States where you are licensed",STATES,default=p["licensed_states"],help="Only include states in which you currently hold the required licenses.")
         reg_scope = st.selectbox("Registration & product scope",REGISTRATION_SCOPES,index=REGISTRATION_SCOPES.index(p.get("registration_scope","Life & Fixed Products Only")))
         st.caption("All email templates, outreach scripts, and PDF exports automatically stay strictly within Life & Fixed Products (life insurance, fixed annuities, guaranteed lifetime income, and long-term care protection) until you switch this after passing your exams.")
+        st.subheader("Lead generation preferences")
+        lead_verts = st.multiselect("Preferred lead generation verticals",LEAD_VERTICAL_OPTIONS,default=p.get("lead_verticals",DEFAULT["lead_verticals"]),help="Choose which verticals are included in your daily live lead list.")
+        lead_count = st.selectbox("Default lead list batch size",[15,25,40],index=[15,25,40].index(p.get("lead_target_count",25)))
         st.subheader("Outreach preferences")
         a,b = st.columns(2)
         tone = a.selectbox("Preferred outreach tone",TONES,index=TONES.index(p["tone"]))
@@ -93,9 +96,15 @@ def render():
             if theme != p["theme"] and accent.lower()==p["accent"].lower():
                 accent = THEMES[theme]["accent"]
             new = dict(p,display_name=name,title=title,subtitle=subtitle,theme=theme,accent=accent,home_city=city,radius=radius,
-                       niches=[x.strip() for x in niches.splitlines() if x.strip()],licensed_states=licensed,registration_scope=reg_scope,tone=tone,
+                       niches=[x.strip() for x in niches.splitlines() if x.strip()],licensed_states=licensed,registration_scope=reg_scope,lead_verticals=lead_verts or DEFAULT["lead_verticals"],lead_target_count=lead_count,tone=tone,
                        language=language,modules=modules,bookmarks=bookmarks)
+            verts_changed = (new.get("lead_verticals") != p.get("lead_verticals")) or (new.get("lead_target_count") != p.get("lead_target_count"))
             apply(new)
+            if verts_changed:
+                from core.search import daily_lead_list
+                st.session_state.leads = daily_lead_list(st.session_state.profile)
+                st.session_state.pop("login_notified_date", None)
+                st.session_state.lead_banner_dismissed = False
             st.session_state.custom_saved = True
             st.rerun()
         except ValueError as e:

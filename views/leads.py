@@ -8,10 +8,12 @@ import streamlit as st
 
 from core.common import *
 from core.search import *
-from core.scripts_pdf import build_scripts_pdf
+from core.scripts_pdf import build_scripts_pdf, pdf_filename, summarize_list_context
 
 def lead_store():
-    return store("leads",[])
+    if "leads" not in st.session_state:
+        st.session_state.leads=daily_lead_list(profile())
+    return st.session_state.leads
 
 def merge(new):
     combined,removed=dedupe(lead_store()+new,profile()["licensed_states"])
@@ -47,7 +49,7 @@ def display_rows(leads,priority=True):
     rows.sort(key=lambda r:({"PASS":0,"PHONE ONLY":1,"HOLD":2}[r["Threshold"]],0 if r["Age-band priority"].startswith("Priority") else 1,-r["Qualification Score"]))
     return rows
 
-def exports(leads,key):
+def exports(leads,key,list_context=None):
     p=profile()
     groups,removed=split_leads(leads,p["licensed_states"])
     email=groups["Verified email"]; phone=groups["Phone only"]
@@ -74,12 +76,14 @@ def exports(leads,key):
     b.download_button("(b) Phone-Only Leads CSV",to_csv(phone_rows,SF_COLUMNS),f"phone_only_leads_{today():%Y%m%d}.csv","text/csv",key=key+"_phone",disabled=not phone,width="stretch")
     dossier=display_rows([l for group in groups.values() for l in group])
     c.download_button("(c) Lead Dossier / Outreach Prep CSV",to_csv(dossier),f"lead_dossier_{today():%Y%m%d}.csv","text/csv",key=key+"_dossier",disabled=not dossier,width="stretch")
-    pdf_bytes=build_scripts_pdf(p,leads)
+    pdf_summary=summarize_list_context(p,leads,list_context)
+    pdf_bytes=build_scripts_pdf(p,leads,list_context=list_context)
+    pdf_name=pdf_filename(p,leads,list_context=list_context)
     d1,d2=st.columns(2)
     d1.download_button(
-        "Download Email Templates & Scripts (PDF)",
+        f"Download Personalized Scripts PDF ({pdf_summary['audience_title']})" if leads else "Download Email Templates & Scripts (PDF)",
         pdf_bytes,
-        f"Email_Templates_and_Scripts_{today():%Y%m%d}.pdf",
+        pdf_name,
         "application/pdf",
         key=key+"_scripts_pdf",
         width="stretch",
@@ -249,7 +253,7 @@ def render():
         a,b,c,d=st.columns(4)
         age=a.selectbox("Age-band preference",["Prioritize 45–55","No age preference","Prioritize 35–44","Prioritize 56–64","Prioritize 65+"])
         size=b.selectbox("Company size",["Any","1–10","11–50","51–200","201–500","500+"])
-        target_count=c.selectbox("Target lead count",[15,25,40],index=1)
+        target_count=c.selectbox("Target lead count",[15,25,40],index=[15,25,40].index(p.get("lead_target_count",25)))
         expand=d.checkbox("Include nearby cities",value=False)
         submitted=st.form_submit_button("Generate leads",type="primary",width="stretch")
     if submitted:
@@ -310,6 +314,32 @@ def render():
         keys={(norm(l["first"]+l["last"]),norm(l["company"])) for l in result["leads"]}
         shown=[l for l in leads if l["id"] in ids or (norm(l["first"]+l["last"]),norm(l["company"])) in keys]
     shown=[l for l in shown if not l["state"] or l["state"] in p["licensed_states"]]
+    avail_verts=sorted({l.get("vertical") for l in shown if l.get("vertical")})
+    vf1,vf2=st.columns([2.5,1.2],vertical_alignment="bottom")
+    chosen_vert_filter=vf1.selectbox(
+        "Filter active lead list by vertical (also personalizes your exported PDF)",
+        ["All verticals"]+avail_verts,
+        key="active_vertical_filter",
+    )
+    if chosen_vert_filter!="All verticals":
+        shown=[l for l in shown if l.get("vertical")==chosen_vert_filter]
+    if vf2.button("🔄 Refresh Live Leads Now",key="refresh_live_leads_btn",width="stretch"):
+        refresh_vert=chosen_vert_filter if chosen_vert_filter!="All verticals" else (p.get("lead_verticals") or ["Education / 403(b)"])[0]
+        refresh_prompt=f"{VERTICALS.get(refresh_vert, refresh_vert)} in {p['home_city']} {(p['licensed_states'] or ['FL'])[0]}"
+        with st.status(f"Refreshing live {refresh_vert} leads…",expanded=True) as rbox:
+            refreshed=generate(
+                refresh_prompt,
+                p,
+                dict(city="",state=(p["licensed_states"] or ["FL"])[0],vertical=refresh_vert,size="Any",expand=False,target_count=p.get("lead_target_count",25)),
+                progress_cb=lambda m: rbox.write(m),
+            )
+            rbox.update(label="Live refresh complete",state="complete",expanded=False)
+        for rl in refreshed["leads"]:
+            rl["vertical"]=refresh_vert
+        st.session_state.last_search=refreshed
+        st.session_state.last_prompt=refresh_prompt
+        merge(refreshed["leads"])
+        st.rerun()
 
     if result:
         st.caption("Search: "+" | ".join(result["queries"]))
@@ -354,7 +384,13 @@ def render():
                 subj,body=outreach_draft_starter(vl,p)
                 st.markdown(f"**{vl['first']} {vl['last']}** — {vl['title']}, {vl['company']} (`{vl['email']}`)")
                 st.code(f"To: {vl['email']}\nSubject: {subj}\n\n{body}",language=None,wrap_lines=True)
-    exports(shown,"leadgen")
+    if chosen_vert_filter!="All verticals":
+        active_ctx=dict(prompt="",topic=chosen_vert_filter,vertical=chosen_vert_filter,city="",state=(p["licensed_states"] or ["FL"])[0])
+    elif result and scope=="Latest search":
+        active_ctx=dict(prompt=st.session_state.get("last_prompt",""),topic=result["topic"],city=result["city"],state=result["state"])
+    else:
+        active_ctx=None
+    exports(shown,"leadgen",list_context=active_ctx)
     review_section()
 
     st.subheader("Public search and research links")
