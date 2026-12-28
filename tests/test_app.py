@@ -76,3 +76,128 @@ def test_lead_page_with_records():
     at.run()
     assert not at.exception
     assert [m.value for m in at.metric][:3]==["1","1","0"]
+
+
+def test_directory_blocklist_and_org_name():
+    from bs4 import BeautifulSoup
+    for blocked in (
+        "https://www.findlaw.com/attorneys/lake-mary",
+        "https://bizprofile.net/fl/lake-mary/acme",
+        "https://clearlyrated.ai/about",
+        "https://www.linkedin.com/in/jane-doe",
+        "https://www.topnpi.com/fl/lake-mary",
+        "https://www.wikihow.com/Find-a-Dentist",
+    ):
+        assert is_directory(blocked), blocked
+    assert not is_directory("https://lakeemmaanimalhospital.com/our-veterinarians/")
+    assert not is_directory("https://nursing.ucf.edu/people/elizabeth-ammann/")
+
+    soup = BeautifulSoup(
+        "<html><head><title>Meet Our Veterinarians | Lake Emma Animal Hospital</title></head><body></body></html>",
+        "html.parser",
+    )
+    assert extract_org_name(soup, "https://lakeemmaanimalhospital.com/our-veterinarians/") == "Lake Emma Animal Hospital"
+
+    soup_ld = BeautifulSoup(
+        '<html><head><title>Attorneys</title><script type="application/ld+json">{"@type":"LegalService","name":"David Law Group, P.A."}</script></head><body></body></html>',
+        "html.parser",
+    )
+    assert extract_org_name(soup_ld, "https://davidlaw.com/attorneys/") == "David Law Group, P.A."
+
+
+def test_extract_people_edu_and_shared_clinic_phone():
+    from bs4 import BeautifulSoup
+    html = """
+    <html><body>
+      <table>
+        <tr>
+          <td><a href="/people/jane-smith/">Jane Smith</a></td>
+          <td>Associate Professor</td>
+          <td><a href="mailto:jane.smith@ucf.edu">jane.smith@ucf.edu</a></td>
+          <td>(407) 823-2660</td>
+        </tr>
+      </table>
+    </body></html>
+    """
+    soup = BeautifulSoup(html, "html.parser")
+    ppl = extract_people(soup, "https://nursing.ucf.edu/faculty/", {"phone": "(407) 823-2660"})
+    assert len(ppl) == 1
+    assert ppl[0]["first"] == "Jane" and ppl[0]["last"] == "Smith"
+    assert ppl[0]["email"] == "jane.smith@ucf.edu" and ppl[0]["email_verified"] is True
+    assert ppl[0]["phone"] == "(407) 823-2660" and ppl[0]["phone_verified"] is True
+
+    d1 = lead(first="Tami", last="Groberg", email="", email_verified=False, phone="(407) 333-2901", phone_verified=True)
+    d2 = lead(first="Claudia", last="Calderon", email="", email_verified=False, phone="(407) 333-2901", phone_verified=True)
+    groups, _ = split_leads([d1, d2], ["FL"])
+    assert len(groups["Phone only"]) == 2
+
+
+def test_formal_greeting_and_draft_starter():
+    doc = lead(first="Tami", last="Groberg", title="Veterinarian (DVM)", company="Lake Emma Animal Hospital", city="Lake Mary")
+    prof = lead(first="Frances", last="Armstrong", title="Clinical Assistant Professor", company="UCF", city="Orlando")
+    owner = lead(first="Tim", last="Giuliani", title="President & CEO", company="Orlando Economic Partnership", city="Orlando")
+    assert formal_greeting(doc) == "Dear Dr. Groberg,"
+    assert formal_greeting(prof) == "Dear Professor Armstrong,"
+    assert formal_greeting(owner) == "Hi Tim,"
+    subj, body = outreach_draft_starter(doc, {"display_name": "Melissa Millan", "title": "Financial Professional", "home_city": "Lake Mary"})
+    assert "Lake Mary" in subj
+    assert "Dear Dr. Groberg," in body
+    assert "Melissa Millan" in body
+
+
+def test_registration_scope_and_scripts_pdf():
+    from core.scripts_pdf import build_scripts_pdf
+    import zlib, re
+
+    # 1. Default registration_scope is Life & Fixed Products Only
+    assert DEFAULT["registration_scope"] == "Life & Fixed Products Only"
+    p_fixed = validate_profile(dict(DEFAULT))
+    assert p_fixed["registration_scope"] == "Life & Fixed Products Only"
+    assert decode_profile(encode_profile(p_fixed))["registration_scope"] == "Life & Fixed Products Only"
+
+    # 2. PDF generation in Life & Fixed Products Only mode returns valid >5KB PDF with ZERO prohibited terms
+    sample_leads = [
+        lead(first="Tami", last="Groberg", title="Veterinarian (DVM)", company="Lake Emma Animal Hospital", email="tgroberg@lakeemmavet.com", email_verified=True),
+        lead(first="Leslie", last="Andujar", title="Dentist (DDS)", company="Dr. Leslie Andujar Practice", email="", email_verified=False, phone="(407) 547-1359", phone_verified=True),
+    ]
+    pdf_bytes = build_scripts_pdf(p_fixed, sample_leads)
+    assert pdf_bytes.startswith(b"%PDF-")
+    assert len(pdf_bytes) > 5000
+
+    # Decompress all PDF streams to inspect full rendered text
+    streams = []
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S):
+        try:
+            streams.append(zlib.decompress(m.group(1)).decode("latin-1", errors="ignore"))
+        except Exception:
+            streams.append(m.group(1).decode("latin-1", errors="ignore"))
+    full_text = "\n".join(streams).lower()
+    assert "life & fixed products only" in full_text
+    assert "dear dr. groberg" in full_text
+    assert "tgroberg@lakeemmavet.com" in full_text
+    for prohibited in (
+        "variable annuity",
+        "variable annuities",
+        "mutual fund",
+        "brokerage",
+        "securities",
+        "investment management",
+        "investment planning",
+        "series 7",
+        "series 6",
+        "nylife securities",
+    ):
+        assert prohibited not in full_text, f"Prohibited term leaked in Life & Fixed mode: {prohibited}"
+
+    # 3. Switching registration_scope to Life, Fixed & Securities-Registered updates PDF cleanly
+    p_reg = validate_profile(dict(DEFAULT, registration_scope="Life, Fixed & Securities-Registered"))
+    assert p_reg["registration_scope"] == "Life, Fixed & Securities-Registered"
+    pdf_reg = build_scripts_pdf(p_reg, sample_leads)
+    assert pdf_reg.startswith(b"%PDF-")
+    reg_streams = []
+    for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_reg, re.S):
+        try:
+            reg_streams.append(zlib.decompress(m.group(1)).decode("latin-1", errors="ignore"))
+        except Exception:
+            reg_streams.append(m.group(1).decode("latin-1", errors="ignore"))
+    assert "life, fixed & securities-registered" in "\n".join(reg_streams).lower()
