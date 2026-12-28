@@ -201,3 +201,123 @@ def test_registration_scope_and_scripts_pdf():
         except Exception:
             reg_streams.append(m.group(1).decode("latin-1", errors="ignore"))
     assert "life, fixed & securities-registered" in "\n".join(reg_streams).lower()
+
+
+def test_pdf_personalizes_per_exported_list_and_no_cap():
+    from core.scripts_pdf import build_scripts_pdf, pdf_filename
+    import zlib, re
+
+    def extract_text(pdf_bytes: bytes) -> str:
+        streams = []
+        for m in re.finditer(rb"stream\r?\n(.*?)\r?\nendstream", pdf_bytes, re.S):
+            try:
+                streams.append(zlib.decompress(m.group(1)).decode("latin-1", errors="ignore"))
+            except Exception:
+                streams.append(m.group(1).decode("latin-1", errors="ignore"))
+        return "\n".join(streams)
+
+    p = validate_profile(dict(DEFAULT))
+    prohibited = (
+        "variable annuity", "variable annuities", "mutual fund", "brokerage",
+        "securities", "investment management", "investment planning",
+        "series 7", "series 6", "nylife securities",
+    )
+
+    # List 1: Veterinary Clinic Owners in Lake Mary FL
+    vet_leads = [
+        lead(first="Tami", last="Groberg", title="DVM", company="Lake Emma Animal Hospital", city="Lake Mary", state="FL", email="tgroberg@lakeemmavet.com", email_verified=True),
+        lead(first="Claudia", last="Calderon", title="Partner Veterinarian", company="Petfolk Lake Mary", city="Lake Mary", state="FL", email="", email_verified=False, phone="(689) 400-8901", phone_verified=True),
+    ]
+    vet_ctx = {"prompt": "veterinary clinic owners in Lake Mary FL", "topic": "veterinary clinic owners", "city": "Lake Mary", "state": "FL"}
+    vet_pdf = build_scripts_pdf(p, vet_leads, list_context=vet_ctx)
+    vet_txt = extract_text(vet_pdf).lower()
+    assert "veterinary clinic owners" in vet_txt
+    assert "lake emma animal hospital" in vet_txt
+    assert "key-person or buy-sell life coverage" in vet_txt
+    assert "claudia calderon" in vet_txt and "voicemail script:" in vet_txt
+    assert "veterinary" in pdf_filename(p, vet_leads, vet_ctx)
+
+    # List 2: UCF Faculty in Orlando FL
+    edu_leads = [
+        lead(first="Frances", last="Armstrong", title="Clinical Assistant Professor", company="UCF College of Nursing", city="Orlando", state="FL", email="frances.armstrong@ucf.edu", email_verified=True, url="https://nursing.ucf.edu/people/frances-armstrong/"),
+    ]
+    edu_ctx = {"prompt": "university faculty in Orlando FL", "topic": "university faculty", "city": "Orlando", "state": "FL"}
+    edu_pdf = build_scripts_pdf(p, edu_leads, list_context=edu_ctx)
+    edu_txt = extract_text(edu_pdf).lower()
+    assert "dear professor armstrong" in edu_txt
+    assert "university retirement benefits" in edu_txt
+    assert "ucf college of nursing" in edu_txt
+    assert "university_faculty" in pdf_filename(p, edu_leads, edu_ctx)
+
+    # List 3: Custom vertical — Bakery Owners in Winter Park FL (35 leads to verify NO 30-lead cap!)
+    bakery_leads = [
+        lead(
+            first=f"Owner{i}",
+            last=f"Baker{i}",
+            title="Founder & Owner",
+            company=f"Winter Park Bakery {i}",
+            city="Winter Park",
+            state="FL",
+            email=f"owner{i}@wpbakery{i}.com" if i <= 20 else "",
+            email_verified=(i <= 20),
+            phone=f"(407) 555-{1000+i:04d}",
+            phone_verified=True,
+        )
+        for i in range(1, 36)
+    ]
+    bakery_ctx = {"prompt": "bakery owners in Winter Park FL", "topic": "bakery owners", "city": "Winter Park", "state": "FL"}
+    bakery_pdf = build_scripts_pdf(p, bakery_leads, list_context=bakery_ctx)
+    bakery_txt = extract_text(bakery_pdf).lower()
+    assert "bakery owners in winter park, fl" in bakery_txt
+    assert "bakery_owners_winter_park" in pdf_filename(p, bakery_leads, bakery_ctx)
+    # Confirm all 35 leads (both #20 email and #35 phone-only) appear — NO 30-lead cap!
+    assert "owner20@wpbakery20.com" in bakery_txt
+    assert "winter park bakery 35" in bakery_txt
+
+    # Confirm genuinely distinct personalized language & zero prohibited securities terms across all 3 PDFs
+    assert vet_txt != edu_txt and edu_txt != bakery_txt
+    for label, txt in (("vet", vet_txt), ("edu", edu_txt), ("bakery", bakery_txt)):
+        for term in prohibited:
+            assert term not in txt, f"Prohibited term {term!r} leaked in {label} PDF"
+
+
+def test_company_from_title_and_last_search_results_render():
+    assert company_from_title("Meet Our Veterinarians | Lake Emma Animal Hospital") == "Lake Emma Animal Hospital"
+    assert company_from_title("Attorneys - David Law Group, P.A.") == "David Law Group, P.A."
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+    at.session_state["last_search"] = {
+        "leads": [lead()],
+        "removed": 0,
+        "queries": ["Lake Mary FL veterinary clinic"],
+        "results": [
+            {"title": "Meet Our Veterinarians | Lake Emma Animal Hospital", "url": "https://lakeemmaanimalhospital.com/", "snippet": "Lake Mary veterinary clinic"}
+        ],
+        "topic": "veterinary clinic owners",
+        "city": "Lake Mary",
+        "state": "FL",
+    }
+    at.session_state["navigate_to"] = "Lead Generation"
+    at.run()
+    assert not at.exception, [e.message for e in at.exception]
+
+
+def test_fresh_login_notification_and_live_starter_leads():
+    # Fresh login immediately shows New Lead List Ready banner & pre-loads verified Central Florida leads
+    at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30).run()
+    assert not at.exception
+    assert any("New Lead List Ready" in m.value for m in at.markdown)
+    assert len(at.session_state["leads"]) > 0
+
+    # Navigate to Lead Generation — leads are already live (not empty!)
+    at.session_state["navigate_to"] = "Lead Generation"
+    at.run()
+    assert not at.exception
+    verified_count = int(at.metric[0].value)
+    phone_count = int(at.metric[1].value)
+    assert (verified_count + phone_count) > 0
+
+    # Filtering by a specific vertical updates displayed leads cleanly
+    v_select = next(s for s in at.selectbox if "Filter active lead list by vertical" in s.label)
+    if "Veterinary" in v_select.options:
+        v_select.set_value("Veterinary").run()
+        assert not at.exception
