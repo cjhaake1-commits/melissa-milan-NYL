@@ -5,6 +5,7 @@ import html
 import streamlit as st
 
 from core.common import *
+from core.search import daily_lead_list, split_leads
 from views import customize, events, leads, practice, resources
 
 st.set_page_config(page_title="Melissa Millan | Command Center",page_icon="🌿",layout="wide",initial_sidebar_state="auto")
@@ -140,6 +141,40 @@ if st.query_params.get("customize")=="1" and not st.session_state.get("opened_cu
     st.session_state.opened_customize=True
     del st.query_params["customize"]
     st.switch_page(pages["Customize My App"])
+
+if "leads" not in st.session_state:
+    st.session_state.leads=daily_lead_list(p)
+
+today_iso=today().isoformat()
+login_groups,_=split_leads(st.session_state.leads,p["licensed_states"])
+n_email=len(login_groups["Verified email"])
+n_phone=len(login_groups["Phone only"])
+
+if st.session_state.get("login_notified_date")!=today_iso:
+    st.session_state.login_notified_date=today_iso
+    st.session_state.lead_banner_dismissed=False
+    if n_email or n_phone:
+        st.toast(
+            f"New lead list ready for {today():%b %d, %Y}: {n_email} verified-email & {n_phone} phone-only leads!",
+            icon="✨",
+        )
+
+if (n_email or n_phone) and not st.session_state.get("lead_banner_dismissed",False):
+    with st.container(border=True):
+        b1,b2,b3=st.columns([4,1.6,0.9],vertical_alignment="center")
+        verts_preview=", ".join(p.get("lead_verticals",[])[:4])
+        if len(p.get("lead_verticals",[]))>4:
+            verts_preview+=f" +{len(p['lead_verticals'])-4} more"
+        b1.markdown(
+            f"✨ **New Lead List Ready for {today():%B %d, %Y}** — "
+            f"**{n_email} verified-email** · **{n_phone} phone-only** leads "
+            f"({verts_preview} · {p['home_city']} / Central FL)"
+        )
+        if "Lead Generation" in pages and b2.button("Open Today's Lead List →",key="open_daily_leads",type="primary",width="stretch"):
+            st.switch_page(pages["Lead Generation"])
+        if b3.button("Dismiss",key="dismiss_lead_banner",width="stretch"):
+            st.session_state.lead_banner_dismissed=True
+            st.rerun()
 
 navigation.run()
 
