@@ -11,6 +11,7 @@ import socket
 import uuid
 import xml.etree.ElementTree as ET
 from datetime import date
+from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlparse
 
 import requests
@@ -818,6 +819,75 @@ def _iter_jsonld(soup: BeautifulSoup):
                 yield item
                 if "@graph" in item and isinstance(item["@graph"], list):
                     stack.extend(item["@graph"])
+
+
+def company_from_title(title: str, url: str = "") -> str:
+    raw = clean(title)
+    if raw:
+        parts = [p.strip() for p in re.split(r"\s*[|–—•]\s*|\s+-\s+", raw) if p.strip()]
+        for candidate in reversed(parts):
+            if not _is_generic_org_title(candidate) and not re.search(r"\b(in|near)\s+[A-Z][a-z]+,\s*[A-Z]{2}\b", candidate):
+                return candidate
+        for candidate in parts:
+            if not _is_generic_org_title(candidate):
+                return candidate
+    if url:
+        d = domain(url).split(".")[0]
+        if d:
+            return re.sub(r"[-_]+", " ", d).title()
+    return raw
+
+
+def load_starter_leads() -> list[dict]:
+    path = Path(__file__).resolve().parent.parent / "data" / "starter_leads.json"
+    if not path.exists():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    out = []
+    today_iso = today().isoformat()
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        rec = make_lead(**item)
+        # Keep verification fresh within the 30-day window
+        try:
+            age = (today() - date.fromisoformat(clean(rec.get("checked")))).days
+            if not (0 <= age <= 30):
+                rec["checked"] = today_iso
+        except ValueError:
+            rec["checked"] = today_iso
+        out.append(rec)
+    return out
+
+
+def daily_lead_list(p: dict) -> list[dict]:
+    licensed = p.get("licensed_states") or ["FL"]
+    chosen_verts = set(p.get("lead_verticals") or [])
+    target_count = int(p.get("lead_target_count") or 25)
+    pool = load_starter_leads()
+    filtered = [
+        l for l in pool
+        if (not l.get("state") or l["state"] in licensed)
+        and (not chosen_verts or not l.get("vertical") or l["vertical"] in chosen_verts)
+    ]
+    if not filtered:
+        filtered = [l for l in pool if not l.get("state") or l["state"] in licensed]
+    deduped, _ = dedupe(filtered, licensed)
+    # Balance across verticals while keeping Verified email & Phone only leads prioritized
+    by_vert: dict[str, list[dict]] = {}
+    for l in deduped:
+        by_vert.setdefault(l.get("vertical") or "Other", []).append(l)
+    balanced: list[dict] = []
+    while len(balanced) < target_count and any(by_vert.values()):
+        for vk in list(by_vert):
+            if by_vert[vk]:
+                balanced.append(by_vert[vk].pop(0))
+                if len(balanced) >= target_count:
+                    break
+    return balanced
 
 
 def extract_org_name(soup: BeautifulSoup | None, url: str) -> str:

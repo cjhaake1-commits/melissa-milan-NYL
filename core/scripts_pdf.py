@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+from collections import Counter
+
 from fpdf import FPDF
 
 from core.common import today
@@ -7,7 +10,6 @@ from core.search import (
     clean,
     formal_greeting,
     normalize_phone,
-    outreach_draft_starter,
     split_leads,
 )
 
@@ -32,6 +34,269 @@ def _ascii(text: str) -> str:
     for k, v in replacements.items():
         s = s.replace(k, v)
     return s.encode("latin-1", errors="replace").decode("latin-1")
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", clean(text).lower()).strip("_")
+    return s[:48] or "lead_list"
+
+
+def detect_lead_vertical(lead: dict | None = None, list_context: dict | None = None) -> str:
+    parts = []
+    if lead:
+        parts.extend([
+            clean(lead.get("title")),
+            clean(lead.get("company")),
+            clean(lead.get("vertical")),
+            clean(lead.get("url")),
+            clean(lead.get("subsource")),
+        ])
+    if list_context:
+        parts.extend([
+            clean(list_context.get("prompt")),
+            clean(list_context.get("topic")),
+            clean(list_context.get("vertical")),
+        ])
+    low = " ".join(parts).lower()
+    if any(k in low for k in ("veterinar", "dvm", "vmd", "animal hospital", "animal clinic", "petfolk", "pet clinic")):
+        return "veterinary"
+    if any(k in low for k in ("professor", "faculty", "university", "college", ".edu", "educator", "403(b)", "dean", "provost", "ucf")):
+        return "faculty"
+    if any(k in low for k in ("dentist", "dental", "dds", "dmd", "physician", "nppes", "npiregistry", "medical", "orthodont", "surgeon", "cardiolog", "pediatr", "dermatol", "chiropract", "optometr", "podiatr", "psycholog", "m.d.", "d.o.")):
+        return "medical"
+    if any(k in low for k in ("attorney", "lawyer", "law firm", "law office", "esq", "counsel", "litigation", "p.a.", "pllc", "legal")):
+        return "legal"
+    if any(k in low for k in ("nonprofit", "non-profit", "501(c)(3)", "501c3", "foundation", "charity", "executive director", "economic partnership", "propublica")):
+        return "nonprofit"
+    return "custom"
+
+
+VERTICAL_DISPLAY = {
+    "faculty": ("Higher-Ed Faculty & Educators", "university faculty and educators"),
+    "medical": ("Physicians & Dentists", "physicians and dentists"),
+    "legal": ("Law Firm Partners & Attorneys", "law firm partners and attorneys"),
+    "veterinary": ("Veterinary Clinic Owners", "veterinary clinic owners and doctors"),
+    "nonprofit": ("501(c)(3) Nonprofit Leaders", "nonprofit executives and leaders"),
+    "custom": ("Local Business Owners & Professionals", "local business owners and professionals"),
+}
+
+
+def summarize_list_context(p: dict, leads: list[dict] | None = None, list_context: dict | None = None) -> dict:
+    leads = leads or []
+    ctx = list_context or {}
+    home_city = clean(p.get("home_city")) or "Lake Mary"
+    default_state = (p.get("licensed_states") or ["FL"])[0]
+
+    # Detect cities from exported leads or list_context
+    lead_cities = [clean(l.get("city")) for l in leads if clean(l.get("city"))]
+    lead_states = [clean(l.get("state")) for l in leads if clean(l.get("state"))]
+    top_cities = [c for c, _ in Counter(lead_cities).most_common(3)]
+    city = clean(ctx.get("city")) or (top_cities[0] if top_cities else home_city)
+    state = clean(ctx.get("state")) or (Counter(lead_states).most_common(1)[0][0] if lead_states else default_state)
+    cities_label = ", ".join(top_cities) if len(top_cities) > 1 else city
+
+    # Detect dominant vertical across the exported leads (or context if leads is empty)
+    if leads:
+        v_counts = Counter(detect_lead_vertical(l, ctx) for l in leads)
+        dominant_vertical = v_counts.most_common(1)[0][0]
+    else:
+        dominant_vertical = detect_lead_vertical(None, ctx)
+
+    raw_topic = clean(ctx.get("topic")) or clean(ctx.get("prompt"))
+    if raw_topic:
+        # Clean leading verbs and trailing city/state from prompt for crisp phrasing
+        cleaned_topic = re.sub(
+            r"^(?:please\s+)?(?:find|search for|show me|get|generate|look for)\s+",
+            "",
+            raw_topic,
+            flags=re.I,
+        ).strip(" .")
+        if city:
+            cleaned_topic = re.sub(r"\b(?:in|near|around)\s+" + re.escape(city) + r"(?:,?\s*" + re.escape(state) + r")?\b", "", cleaned_topic, flags=re.I).strip(" ,.")
+        cleaned_topic = re.sub(r"\b" + re.escape(state) + r"\b$", "", cleaned_topic).strip(" ,.")
+    else:
+        cleaned_topic = ""
+
+    if dominant_vertical == "custom" and cleaned_topic:
+        audience_title = cleaned_topic.title()
+        audience_phrase = cleaned_topic.lower()
+    else:
+        audience_title, audience_phrase = VERTICAL_DISPLAY[dominant_vertical]
+        if cleaned_topic and len(cleaned_topic) <= 55:
+            audience_title = cleaned_topic.title()
+
+    label = f"{audience_title} in {cities_label}, {state}"
+    slug = _slug(f"{audience_title}_{city}") if (leads or raw_topic) else "vertical_templates"
+    return {
+        "label": label,
+        "slug": slug,
+        "dominant_vertical": dominant_vertical,
+        "audience_title": audience_title,
+        "audience_phrase": audience_phrase,
+        "city": city,
+        "cities_label": cities_label,
+        "state": state,
+        "raw_prompt": clean(ctx.get("prompt")),
+    }
+
+
+def pdf_filename(p: dict, leads: list[dict] | None = None, list_context: dict | None = None) -> str:
+    summary = summarize_list_context(p, leads, list_context)
+    return f"Email_Templates_and_Scripts_{summary['slug']}_{today():%Y%m%d}.pdf"
+
+
+def _vertical_value_angle(vertical: str, audience_phrase: str, is_life_fixed: bool) -> dict[str, str]:
+    extra = (
+        ""
+        if is_life_fixed
+        else " We can also coordinate broader long-term retirement planning alongside your guaranteed fixed income floor."
+    )
+    if vertical == "faculty":
+        return {
+            "email_angle": (
+                "Many faculty members I meet have built strong university retirement benefits over the years, and sometimes also have older plans from prior institutions, "
+                "yet want to explore how a guaranteed, pension-like fixed lifetime income floor ('self-pensioning') and family life protection fit alongside what they already have in place."
+                + extra
+            ),
+            "phone_angle": (
+                "coordinating existing university or prior-institution benefits, family life protection, "
+                "and building a guaranteed, pension-like fixed lifetime income floor for retirement"
+            ),
+            "vm_angle": "family life protection and guaranteed fixed retirement income options that complement university benefits",
+        }
+    if vertical == "medical":
+        return {
+            "email_angle": (
+                "Between caring for patients and managing a busy clinical schedule, many physicians and dentists tell me they rarely have time to review "
+                "whether their family life protection, long-term care planning, and a carved-out guaranteed fixed lifetime income stream ('self-pensioning') "
+                "are aligned alongside what they have already built."
+                + extra
+            ),
+            "phone_angle": (
+                "reviewing family life protection, long-term care planning, and carving out a predictable, "
+                "guaranteed fixed lifetime income floor alongside their existing plans"
+            ),
+            "vm_angle": "family protection, long-term care, and guaranteed fixed lifetime income planning for clinicians",
+        }
+    if vertical == "legal":
+        return {
+            "email_angle": (
+                "I work with local attorneys and firm partners on practical family and partnership life protection, long-term care planning, "
+                "and building a guaranteed, pension-like fixed income stream for retirement - including coordinating older benefit plans from prior firms or public service."
+                + extra
+            ),
+            "phone_angle": (
+                "family and partnership life protection, coordinating prior benefit plans, "
+                "and establishing a predictable, guaranteed fixed lifetime income floor"
+            ),
+            "vm_angle": "partner life protection and guaranteed fixed income planning for attorneys",
+        }
+    if vertical == "veterinary":
+        return {
+            "email_angle": (
+                "Many veterinary clinic owners and doctors I speak with have put tremendous energy into building their practice, and want to make sure their practice protection "
+                "(such as key-person or buy-sell life coverage), family protection, and a personal guaranteed fixed lifetime income floor outside the clinic are set up cleanly."
+                + extra
+            ),
+            "phone_angle": (
+                "practice continuity life coverage (key-person or buy-sell), family protection, "
+                "and building a personal guaranteed fixed lifetime income floor outside the clinic"
+            ),
+            "vm_angle": "practice continuity life protection and guaranteed fixed retirement income for veterinary clinic leaders",
+        }
+    if vertical == "nonprofit":
+        return {
+            "email_angle": (
+                "Nonprofit leaders often spend all day taking care of their mission and staff, while having very little time to look at how to supplement "
+                "nonprofit benefits with family life protection, long-term care planning, and a guaranteed, pension-like fixed lifetime income floor."
+                + extra
+            ),
+            "phone_angle": (
+                "supplementing nonprofit benefits with family life protection, long-term care planning, "
+                "and a guaranteed, pension-like fixed lifetime income floor"
+            ),
+            "vm_angle": "family life protection and guaranteed fixed retirement income options for nonprofit leaders",
+        }
+    # Custom audience (e.g. bakery owners, contractors, CPAs, restaurant owners)
+    return {
+        "email_angle": (
+            f"I work with {audience_phrase} on practical business continuity life protection (key-person and buy-sell coverage), "
+            "family and long-term care protection, and establishing a predictable, guaranteed fixed lifetime income floor ('self-pensioning') outside the business."
+            + extra
+        ),
+        "phone_angle": (
+            f"helping {audience_phrase} with business continuity life protection, family protection, "
+            "and building a predictable, guaranteed fixed lifetime income floor"
+        ),
+        "vm_angle": f"business continuity life protection and guaranteed fixed retirement income for {audience_phrase}",
+    }
+
+
+def personalized_lead_email(l: dict, p: dict, list_summary: dict) -> tuple[str, str]:
+    sender = clean(p.get("display_name")) or "Melissa Millan"
+    sender_title = clean(p.get("title")) or "Financial Professional"
+    scope = p.get("registration_scope", LIFE_FIXED_SCOPE)
+    is_life_fixed = scope == LIFE_FIXED_SCOPE
+
+    greeting = formal_greeting(l)
+    company = clean(l.get("company")) or "your organization"
+    title = clean(l.get("title"))
+    city = clean(l.get("city")) or list_summary["city"]
+    vertical = detect_lead_vertical(l, list_summary)
+    angles = _vertical_value_angle(vertical, list_summary["audience_phrase"], is_life_fixed)
+
+    role_phrase = f"as {title} at {company}" if title else f"at {company}"
+    prior = clean(l.get("prior"))
+    prior_timing = clean(l.get("prior_timing"))
+    prior_line = ""
+    if prior and prior_timing:
+        prior_line = (
+            f" I also noticed your earlier time with {prior} ({prior_timing}) - many professionals in that position "
+            "find it helpful to review how older benefit plans coordinate with their current protection and guaranteed fixed income goals."
+        )
+
+    subject = f"Quick hello from {city} - {company}"
+    body = "\n\n".join([
+        greeting,
+        f"I came across your profile {role_phrase} here in {city} and wanted to send a brief note.{prior_line}",
+        angles["email_angle"],
+        (
+            "There is no fee or hourly charge to compare notes - evaluating a situation is complimentary, "
+            "and New York Life compensates me only if someone chooses to participate. "
+            "If a brief 15-minute conversation at your convenience is ever helpful, I would be glad to connect."
+        ),
+        f"Warm regards,\n{sender}\n{sender_title}, New York Life",
+        "If you would prefer not to receive future emails from me, just reply and let me know.",
+    ])
+    return subject, body
+
+
+def personalized_lead_phone_and_vm(l: dict, p: dict, list_summary: dict) -> tuple[str, str]:
+    sender = clean(p.get("display_name")) or "Melissa Millan"
+    scope = p.get("registration_scope", LIFE_FIXED_SCOPE)
+    is_life_fixed = scope == LIFE_FIXED_SCOPE
+
+    gr = formal_greeting(l).rstrip(",")
+    company = clean(l.get("company")) or "your organization"
+    title = clean(l.get("title")) or "a leader"
+    city = clean(l.get("city")) or list_summary["city"]
+    vertical = detect_lead_vertical(l, list_summary)
+    angles = _vertical_value_angle(vertical, list_summary["audience_phrase"], is_life_fixed)
+
+    phone_opener = (
+        f"{gr}, this is {sender} with New York Life here in {city}. "
+        f"I saw your work as {title} at {company} and wanted to briefly introduce myself. "
+        f"I work with local professionals on {angles['phone_angle']}. "
+        "Evaluating a situation is completely complimentary with no fee or hourly rate - "
+        "would a quick 15-minute introductory call next week ever be helpful?"
+    )
+    voicemail = (
+        f"Hello {gr.replace('Dear ', '').replace('Hi ', '')}, this is {sender} with New York Life in {city}. "
+        f"I saw your profile at {company} and wanted to say a quick hello. "
+        f"I help local professionals with {angles['vm_angle']}. "
+        "No rush at all - if a complimentary 15-minute conversation is ever useful, you can reach me at [Your Phone]. Have a great week."
+    )
+    return phone_opener, voicemail
 
 
 class _ScriptsPDF(FPDF):
@@ -82,7 +347,7 @@ class _ScriptsPDF(FPDF):
     def script_box(self, label: str, text: str):
         self.set_font("Helvetica", "B", 9)
         self.set_text_color(50, 65, 85)
-        self.cell(0, 5, _ascii(label), new_x="LMARGIN", new_y="NEXT")
+        self.multi_cell(0, 4.8, _ascii(label), new_x="LMARGIN", new_y="NEXT")
         self.set_text_color(20, 32, 46)
         self.set_fill_color(246, 248, 251)
         self.set_draw_color(210, 218, 228)
@@ -91,170 +356,49 @@ class _ScriptsPDF(FPDF):
         self.ln(2.5)
 
 
-def _vertical_templates(p: dict) -> list[dict]:
+def _reference_vertical_templates(p: dict) -> list[dict]:
     sender = clean(p.get("display_name")) or "Melissa Millan"
     title = clean(p.get("title")) or "Financial Professional"
     city = clean(p.get("home_city")) or "Lake Mary"
-    scope = p.get("registration_scope", LIFE_FIXED_SCOPE)
-    is_life_fixed = scope == LIFE_FIXED_SCOPE
-
+    is_life_fixed = p.get("registration_scope", LIFE_FIXED_SCOPE) == LIFE_FIXED_SCOPE
     sig = f"Warm regards,\n{sender}\n{title}, New York Life\n\nIf you would prefer not to receive future emails from me, just reply and let me know."
-    extra_scope = (
-        ""
-        if is_life_fixed
-        else " We can also coordinate broader long-term retirement planning alongside your guaranteed fixed income floor."
-    )
 
-    return [
-        {
-            "name": "1. Higher-Ed Faculty & Educators (Greeting: Dear Professor LastName,)",
-            "subject": f"Quick hello from a fellow {city}-area professional",
+    specs = [
+        ("faculty", "Higher-Ed Faculty & Educators", "Dear Professor [LastName],", "[University/College]"),
+        ("medical", "Physicians & Dentists", "Dear Dr. [LastName],", "[Practice Name]"),
+        ("legal", "Law Firm Partners & Attorneys", "Hi [FirstName],", "[Firm Name]"),
+        ("veterinary", "Veterinary Clinic Owners", "Dear Dr. [LastName],", "[Clinic Name]"),
+        ("nonprofit", "501(c)(3) Nonprofit Leaders", "Hi [FirstName],", "[Organization Name]"),
+        ("custom", "Local Business Owners & CPAs", "Hi [FirstName],", "[Company Name]"),
+    ]
+    out = []
+    for idx, (vkey, vlabel, greeting, org_ph) in enumerate(specs, 1):
+        _, phrase = VERTICAL_DISPLAY[vkey]
+        angles = _vertical_value_angle(vkey, phrase, is_life_fixed)
+        out.append({
+            "name": f"{idx}. {vlabel} (Greeting: {greeting})",
+            "subject": f"Quick hello from {city} - {org_ph}",
             "email": (
-                "Dear Professor [LastName],\n\n"
-                f"I came across your faculty profile at [University/College] and wanted to send a brief note from here in the {city} area. "
-                "Many faculty members I meet have built strong university retirement benefits over the years, and sometimes also have older plans from prior institutions, "
-                "yet want to explore how a guaranteed, pension-like fixed lifetime income floor and family life protection fit alongside what they already have in place."
-                f"{extra_scope}\n\n"
-                "There is no fee or hourly charge to compare notes - evaluating a situation is complimentary, and New York Life compensates me only if someone chooses to participate. "
+                f"{greeting}\n\n"
+                f"I came across your profile at {org_ph} here in {city} and wanted to send a brief note.\n\n"
+                f"{angles['email_angle']}\n\n"
+                "There is no fee or hourly charge to compare notes - evaluating a situation is complimentary, "
+                "and New York Life compensates me only if someone chooses to participate. "
                 "Would a brief 15-minute conversation at your convenience be helpful?\n\n"
                 + sig
             ),
             "phone": (
-                f"Hi Professor [LastName], this is {sender} with New York Life here in {city}. "
-                "I work with local university faculty on coordinating existing benefits, family life protection, and building a guaranteed, pension-like fixed income floor for retirement. "
-                "I am not calling with a sales pitch - just seeing if a quick 15-minute introductory call next week would ever be useful. What day usually works best for you?"
+                f"{greeting.rstrip(',')} - this is {sender} with New York Life here in {city}. "
+                f"I work with local {phrase} on {angles['phone_angle']}. "
+                "No sales pitch - would a brief 15-minute introductory call next week ever be useful?"
             ),
             "voicemail": (
-                f"Hello Professor [LastName], this is {sender} with New York Life in {city}. "
-                "I work with local educators on life protection and guaranteed fixed retirement income options that complement university benefits. "
-                "No rush at all - if you would like to compare notes for 15 minutes, you can reach me at [Your Phone]. Have a wonderful week."
+                f"Hello, this is {sender} with New York Life in {city}. "
+                f"I work with local {phrase} on {angles['vm_angle']}. "
+                "If a complimentary 15-minute conversation is ever helpful, you can reach me at [Your Phone]."
             ),
-        },
-        {
-            "name": "2. Physicians & Dentists (Greeting: Dear Dr. LastName,)",
-            "subject": f"Brief introduction - {city} protection & guaranteed income planning",
-            "email": (
-                "Dear Dr. [LastName],\n\n"
-                f"I saw your practice profile in {city} and wanted to reach out briefly. "
-                "Between caring for patients and managing a busy clinical schedule, many physicians and dentists tell me they rarely have time to review "
-                "whether their family life protection, long-term care planning, and a carved-out guaranteed fixed lifetime income stream ('self-pensioning') "
-                "are aligned alongside what they have already built."
-                f"{extra_scope}\n\n"
-                "Evaluating a situation is completely complimentary with no fee or hourly rate - New York Life compensates me based on participation. "
-                "If a brief 15-minute conversation at a time that fits your clinic schedule would be helpful, I would love to connect.\n\n"
-                + sig
-            ),
-            "phone": (
-                f"Hello Dr. [LastName], this is {sender} with New York Life here in {city}. "
-                "I know your clinic schedule is full, so I will be very brief. I help local physicians and dentists review family protection, long-term care, "
-                "and carving out a predictable, guaranteed fixed lifetime income floor alongside their existing plans. "
-                "Would you be open to a quick 15-minute introduction later this month?"
-            ),
-            "voicemail": (
-                f"Hello Dr. [LastName], this is {sender} with New York Life in {city}. "
-                "I work with local clinicians on family protection and guaranteed fixed lifetime income planning. "
-                "If a complimentary 15-minute review is ever helpful, my direct number is [Your Phone]. Wishing you a smooth week at the practice."
-            ),
-        },
-        {
-            "name": "3. Law Firm Partners & Attorneys (Greeting: Hi FirstName,)",
-            "subject": f"Quick hello from {city} - [Firm Name]",
-            "email": (
-                "Hi [FirstName],\n\n"
-                f"I came across your profile as [Title] at [Firm Name] and wanted to introduce myself from here in the {city} area. "
-                "I work with local attorneys and firm partners on practical family and partnership life protection, long-term care planning, "
-                "and building a guaranteed, pension-like fixed income stream for retirement - including coordinating older benefit plans from prior firms or public service."
-                f"{extra_scope}\n\n"
-                "There is no fee or hourly rate to talk through options; New York Life compensates me only if someone chooses to participate. "
-                "If a 15-minute conversation is ever helpful, I would be glad to connect at your convenience.\n\n"
-                + sig
-            ),
-            "phone": (
-                f"Hi [FirstName], this is {sender} with New York Life in {city}. "
-                "I work with local law firm partners on family and partner life protection and building a predictable, guaranteed fixed lifetime income floor. "
-                "No sales pressure at all - would a brief 15-minute call next week make sense to compare notes?"
-            ),
-            "voicemail": (
-                f"Hi [FirstName], {sender} with New York Life here in {city}. "
-                "I work with local attorneys on life protection and guaranteed fixed income planning. "
-                "If you ever want an independent, complimentary second look, my number is [Your Phone]. Hope your week is going well."
-            ),
-        },
-        {
-            "name": "4. Veterinary Clinic Owners & Practice Owners (Greeting: Dear Dr. LastName, or Hi FirstName,)",
-            "subject": f"Quick hello from a fellow {city} professional - [Clinic Name]",
-            "email": (
-                "Dear Dr. [LastName],\n\n"
-                f"I came across [Clinic Name] here in {city} and admired the work your team is doing for local families and their pets. "
-                "Many practice owners I speak with have put tremendous energy into building their clinic, and want to make sure their practice protection "
-                "(such as key-person or buy-sell life coverage), family protection, and a personal guaranteed fixed lifetime income floor outside the practice "
-                "are set up cleanly."
-                f"{extra_scope}\n\n"
-                "There is no fee or hourly charge for an evaluation - New York Life compensates me based on participation. "
-                "If a brief 15-minute conversation at your convenience would be useful, I would enjoy hearing about your goals for the year.\n\n"
-                + sig
-            ),
-            "phone": (
-                f"Hi Dr. [LastName], this is {sender} with New York Life here in {city}. "
-                "I work with local veterinary and practice owners on practice continuity life coverage and building a guaranteed fixed income floor outside the clinic. "
-                "Would you have 15 minutes next week for a relaxed introductory chat?"
-            ),
-            "voicemail": (
-                f"Hello Dr. [LastName], this is {sender} with New York Life in {city}. "
-                "I work with local veterinary clinic owners on practice life protection and guaranteed fixed retirement income. "
-                "Feel free to reach me at [Your Phone] if a complimentary 15-minute conversation is ever helpful."
-            ),
-        },
-        {
-            "name": "5. 501(c)(3) Nonprofit Leaders (Greeting: Hi FirstName,)",
-            "subject": f"Hello from {city} - [Organization Name]",
-            "email": (
-                "Hi [FirstName],\n\n"
-                f"Thank you for the leadership you and your team provide at [Organization Name] here in our {city} / Central Florida community. "
-                "Nonprofit executives often spend all day taking care of their mission and staff, while having very little time to look at how to supplement "
-                "nonprofit benefits with family life protection, long-term care planning, and a guaranteed, pension-like fixed lifetime income floor."
-                f"{extra_scope}\n\n"
-                "Evaluating a situation is complimentary with no fee or hourly rate, and New York Life compensates me only if someone chooses to participate. "
-                "If a brief 15-minute conversation is ever helpful, I would be glad to connect.\n\n"
-                + sig
-            ),
-            "phone": (
-                f"Hi [FirstName], this is {sender} with New York Life here in {city}. "
-                "I really appreciate the work [Organization Name] does in our community. "
-                "I help nonprofit leaders supplement their existing benefits with family life protection and guaranteed fixed lifetime income. "
-                "Would you be open to a quick 15-minute call sometime next week?"
-            ),
-            "voicemail": (
-                f"Hi [FirstName], this is {sender} with New York Life in {city}. "
-                "I work with local nonprofit leaders on family protection and guaranteed fixed retirement income options. "
-                "If you would like to connect for a complimentary 15-minute chat, my number is [Your Phone]."
-            ),
-        },
-        {
-            "name": "6. Local Business Owners & CPAs (Greeting: Hi FirstName,)",
-            "subject": f"Quick hello from {city} - [Company Name]",
-            "email": (
-                "Hi [FirstName],\n\n"
-                f"I came across [Company Name] here in {city} and wanted to send a brief introduction. "
-                "I work with local business owners and CPAs on practical business continuity life protection (key-person and buy-sell funding), "
-                "family protection, and establishing a predictable, guaranteed fixed lifetime income floor for retirement."
-                f"{extra_scope}\n\n"
-                "There is no fee or hourly charge to compare notes - New York Life compensates me based on participation. "
-                "Would a brief 15-minute introductory conversation at your convenience be useful?\n\n"
-                + sig
-            ),
-            "phone": (
-                f"Hi [FirstName], this is {sender} with New York Life in {city}. "
-                "I work with local business owners and CPAs on business continuity life protection and guaranteed fixed retirement income. "
-                "No sales pitch - just seeing if a quick 15-minute introduction next week would be helpful."
-            ),
-            "voicemail": (
-                f"Hi [FirstName], {sender} with New York Life here in {city}. "
-                "I work with local business owners on continuity protection and predictable fixed lifetime income. "
-                "If a brief 15-minute conversation is ever helpful, you can reach me at [Your Phone]."
-            ),
-        },
-    ]
+        })
+    return out
 
 
 def _reply_scripts(p: dict) -> list[tuple[str, str]]:
@@ -287,7 +431,8 @@ def _reply_scripts(p: dict) -> list[tuple[str, str]]:
     ]
 
 
-def build_scripts_pdf(p: dict, leads: list[dict] | None = None) -> bytes:
+def build_scripts_pdf(p: dict, leads: list[dict] | None = None, list_context: dict | None = None) -> bytes:
+    leads = leads or []
     sender = clean(p.get("display_name")) or "Melissa Millan"
     title = clean(p.get("title")) or "Financial Professional"
     subtitle = clean(p.get("subtitle")) or f"{clean(p.get('home_city')) or 'Lake Mary'} & Central Florida"
@@ -295,23 +440,39 @@ def build_scripts_pdf(p: dict, leads: list[dict] | None = None) -> bytes:
     licensed = ", ".join(p.get("licensed_states") or ["FL"])
     is_life_fixed = scope == LIFE_FIXED_SCOPE
 
-    pdf = _ScriptsPDF(f"{sender} - Email Templates & Outreach Scripts", scope)
+    summary = summarize_list_context(p, leads, list_context)
+    groups, _ = split_leads(leads, p.get("licensed_states") or ["FL"]) if leads else ({"Verified email": [], "Phone only": [], "Needs review": []}, 0)
+    ver_email = groups["Verified email"]
+    phone_only = groups["Phone only"]
+    has_exported_leads = bool(ver_email or phone_only)
+
+    header_title = (
+        f"{sender} - {summary['label']}"
+        if has_exported_leads
+        else f"{sender} - Email Templates & Outreach Scripts"
+    )
+    pdf = _ScriptsPDF(header_title, scope)
     pdf.add_page()
 
     # Title Banner
     pdf.set_fill_color(16, 34, 59)
     pdf.set_text_color(255, 255, 255)
-    pdf.set_font("Helvetica", "B", 16)
-    pdf.cell(0, 11, _ascii(f"  {sender} - Email Templates & Call Scripts"), fill=True, new_x="LMARGIN", new_y="NEXT")
-    pdf.set_font("Helvetica", "", 10)
-    pdf.cell(0, 7, _ascii(f"  {title}, New York Life  |  {subtitle}  |  Generated {today().isoformat()}"), fill=True, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "B", 15)
+    pdf.cell(0, 10, _ascii(f"  {sender} - Personalized Email Templates & Call Scripts"), fill=True, new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font("Helvetica", "", 9.5)
+    banner_sub = (
+        f"  Lead List: {summary['label']}  |  {len(ver_email)} Verified Email, {len(phone_only)} Phone-Only  |  {today().isoformat()}"
+        if has_exported_leads
+        else f"  {title}, New York Life  |  {subtitle}  |  Generated {today().isoformat()}"
+    )
+    pdf.cell(0, 7, _ascii(banner_sub), fill=True, new_x="LMARGIN", new_y="NEXT")
     pdf.set_text_color(20, 32, 46)
     pdf.ln(3)
 
     # Compliance & Registration Scope Banner
     pdf.set_fill_color(255, 248, 232)
     pdf.set_draw_color(215, 164, 73)
-    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_font("Helvetica", "B", 9.2)
     scope_note = (
         f"REGISTRATION SCOPE: {scope}  |  LICENSED STATES: {licensed}\n"
         + (
@@ -326,62 +487,105 @@ def build_scripts_pdf(p: dict, leads: list[dict] | None = None) -> bytes:
         "Evaluating a situation is complimentary (no client fee or hourly rate); New York Life compensates you based on participation. "
         "Never promise anything beyond contractual guarantees."
     )
-    pdf.multi_cell(0, 4.8, _ascii(scope_note), border=1, fill=True, padding=3, new_x="LMARGIN", new_y="NEXT")
+    pdf.multi_cell(0, 4.7, _ascii(scope_note), border=1, fill=True, padding=3, new_x="LMARGIN", new_y="NEXT")
     pdf.ln(2)
 
-    # Section 1: Vertical-by-Vertical Email Templates & Phone/Voicemail Scripts
-    pdf.section_heading("Section 1: Vertical Email Templates & Phone / Voicemail Scripts")
-    pdf.body_text(
-        "Use these templates as a warm, curious, non-salesy starting point and personalize every single email one-to-one "
-        "with the recipient's actual title, organization, and city. Use 'Dear Dr. LastName,' for physicians, dentists, "
-        "veterinarians, and PhDs; 'Dear Professor LastName,' for university faculty; and 'Hi FirstName,' for business owners, "
-        "attorneys, and nonprofit leaders.",
-        italic=True,
-    )
+    if has_exported_leads:
+        # SECTION 1: Custom Outreach Playbook for THIS Exported Lead List
+        pdf.section_heading(f"Section 1: Custom Outreach Playbook - {summary['label']}")
+        pdf.body_text(
+            f"Exported Lead List: {summary['label']} - {len(ver_email)} Verified Email, {len(phone_only)} Phone-Only. "
+            "The campaign template and every individual draft below are tailored specifically to this list's audience, organizations, and local market.",
+            italic=True,
+        )
+        dom = summary["dominant_vertical"]
+        angles = _vertical_value_angle(dom, summary["audience_phrase"], is_life_fixed)
+        sample_greeting = (
+            "Dear Professor [LastName]," if dom == "faculty"
+            else ("Dear Dr. [LastName]," if dom in ("medical", "veterinary") else "Hi [FirstName],")
+        )
+        sig = f"Warm regards,\n{sender}\n{title}, New York Life\n\nIf you would prefer not to receive future emails from me, just reply and let me know."
+        campaign_email = (
+            f"{sample_greeting}\n\n"
+            f"I came across your profile at [Organization] here in {summary['cities_label']} and wanted to reach out briefly.\n\n"
+            f"{angles['email_angle']}\n\n"
+            "There is no fee or hourly charge to compare notes - evaluating a situation is complimentary, "
+            "and New York Life compensates me only if someone chooses to participate. "
+            "If a brief 15-minute conversation at your convenience would be helpful, I would love to connect.\n\n"
+            + sig
+        )
+        campaign_phone = (
+            f"{sample_greeting.rstrip(',')} - this is {sender} with New York Life here in {summary['cities_label']}. "
+            f"I work with {summary['audience_phrase']} in {summary['cities_label']} on {angles['phone_angle']}. "
+            "Evaluating a situation is complimentary with no fee - would a quick 15-minute introductory call next week ever be helpful?"
+        )
+        campaign_vm = (
+            f"Hello, this is {sender} with New York Life in {summary['cities_label']}. "
+            f"I work with {summary['audience_phrase']} on {angles['vm_angle']}. "
+            "No rush at all - if a complimentary 15-minute conversation is ever helpful, you can reach me at [Your Phone]."
+        )
+        pdf.script_box(
+            f"List Campaign Email Template ({summary['audience_title']})  |  Subject: Quick hello from {summary['city']} - [Organization]",
+            campaign_email,
+        )
+        pdf.script_box(f"List Phone Call Opener ({summary['audience_title']})", campaign_phone)
+        pdf.script_box(f"List Voicemail Script ({summary['audience_title']})", campaign_vm)
 
-    for v in _vertical_templates(p):
-        pdf.sub_heading(v["name"])
-        pdf.script_box(f"One-to-One Email  |  Subject: {v['subject']}", v["email"])
-        pdf.script_box("Phone Call Opener", v["phone"])
-        pdf.script_box("Voicemail Script", v["voicemail"])
+        # SECTION 2: Personalized One-to-One Drafts for EVERY Exported Lead (NO 30-lead cap!)
+        pdf.add_page()
+        pdf.section_heading(
+            f"Section 2: Personalized One-to-One Drafts for Every Exported Lead ({len(ver_email)} Email, {len(phone_only)} Phone)"
+        )
+        if ver_email:
+            pdf.sub_heading(f"Individualized One-to-One Email Drafts ({len(ver_email)} Verified-Email Leads)")
+            for idx, l in enumerate(ver_email, 1):
+                subj, body = personalized_lead_email(l, p, summary)
+                header_line = (
+                    f"{idx}. {l['first']} {l['last']} - {l['title']}, {l['company']} "
+                    f"({l['city']}, {l['state']})  |  To: {l['email']}"
+                )
+                pdf.script_box(header_line, f"Subject: {subj}\n\n{body}")
+        if phone_only:
+            pdf.sub_heading(f"Tailored Phone Call Openers & Voicemails ({len(phone_only)} Phone-Only Leads)")
+            for idx, l in enumerate(phone_only, 1):
+                opener, vm = personalized_lead_phone_and_vm(l, p, summary)
+                ph = normalize_phone(l.get("phone")) or clean(l.get("phone"))
+                header_line = (
+                    f"{idx}. {l['first']} {l['last']} - {l['title']}, {l['company']} "
+                    f"({l['city']}, {l['state']})  |  Phone: {ph}"
+                )
+                pdf.script_box(header_line, f"LIVE CALL OPENER:\n{opener}\n\nVOICEMAIL SCRIPT:\n{vm}")
 
-    # Section 2: Common Reply Scripts
-    pdf.section_heading("Section 2: Warm One-to-One Reply Scripts & Opt-Out Protocol")
-    for label, text in _reply_scripts(p):
-        pdf.script_box(label, text)
+        # SECTION 3: Warm Reply Scripts & Opt-Out Protocol
+        pdf.section_heading("Section 3: Warm One-to-One Reply Scripts & Opt-Out Protocol")
+        for label, text in _reply_scripts(p):
+            pdf.script_box(label, text)
 
-    # Section 3: Tailored Drafts for Current Generated Leads (when present)
-    if leads:
-        groups, _ = split_leads(leads, p.get("licensed_states") or ["FL"])
-        ver_email = groups["Verified email"]
-        phone_only = groups["Phone only"]
-        if ver_email or phone_only:
-            pdf.add_page()
-            pdf.section_heading(
-                f"Section 3: Tailored One-to-One Drafts for Current Leads ({len(ver_email)} Email, {len(phone_only)} Phone)"
-            )
-            if ver_email:
-                pdf.sub_heading(f"Individualized One-to-One Email Drafts ({len(ver_email)} Verified-Email Leads)")
-                for l in ver_email[:30]:
-                    subj, body = outreach_draft_starter(l, p)
-                    header_line = (
-                        f"{l['first']} {l['last']} - {l['title']}, {l['company']} "
-                        f"({l['city']}, {l['state']})  |  To: {l['email']}"
-                    )
-                    pdf.script_box(header_line, f"Subject: {subj}\n\n{body}")
-            if phone_only:
-                pdf.sub_heading(f"Tailored Phone Call Openers ({len(phone_only)} Phone-Only Leads)")
-                for l in phone_only[:30]:
-                    gr = formal_greeting(l).rstrip(",")
-                    ph = normalize_phone(l.get("phone")) or clean(l.get("phone"))
-                    opener = (
-                        f"{gr}, this is {sender} with New York Life here in {clean(l.get('city')) or p.get('home_city', 'Lake Mary')}. "
-                        f"I saw your work as {clean(l.get('title')) or 'a leader'} at {clean(l.get('company')) or 'your organization'} "
-                        "and wanted to briefly introduce myself. I help local professionals review family and business life protection "
-                        "and explore guaranteed, pension-like fixed lifetime income options alongside what they already have in place. "
-                        "Evaluating a situation is complimentary with no fee - would a quick 15-minute call next week ever be helpful?"
-                    )
-                    header_line = f"{l['first']} {l['last']} - {l['title']}, {l['company']}  |  Phone: {ph}"
-                    pdf.script_box(header_line, opener)
+        # SECTION 4: General Vertical Reference Library
+        pdf.add_page()
+        pdf.section_heading("Section 4: General Vertical Reference Library")
+        for v in _reference_vertical_templates(p):
+            pdf.sub_heading(v["name"])
+            pdf.script_box(f"Reference Email  |  Subject: {v['subject']}", v["email"])
+            pdf.script_box("Phone Opener", v["phone"])
+            pdf.script_box("Voicemail", v["voicemail"])
+    else:
+        # Pre-search general vertical template guide
+        pdf.section_heading("Section 1: Vertical Email Templates & Phone / Voicemail Scripts")
+        pdf.body_text(
+            "Generate or select a lead list to automatically personalize Section 1 & Section 2 to that exact exported list. "
+            "Use 'Dear Dr. LastName,' for physicians, dentists, veterinarians, and PhDs; 'Dear Professor LastName,' for university faculty; "
+            "and 'Hi FirstName,' for business owners, attorneys, and nonprofit leaders.",
+            italic=True,
+        )
+        for v in _reference_vertical_templates(p):
+            pdf.sub_heading(v["name"])
+            pdf.script_box(f"One-to-One Email  |  Subject: {v['subject']}", v["email"])
+            pdf.script_box("Phone Call Opener", v["phone"])
+            pdf.script_box("Voicemail Script", v["voicemail"])
+
+        pdf.section_heading("Section 2: Warm One-to-One Reply Scripts & Opt-Out Protocol")
+        for label, text in _reply_scripts(p):
+            pdf.script_box(label, text)
 
     return bytes(pdf.output())

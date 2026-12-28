@@ -78,6 +78,11 @@ THEMES = {
 }
 TONES = ["Warm and curious", "Brief and professional", "Event follow-up"]
 REGISTRATION_SCOPES = ["Life & Fixed Products Only", "Life, Fixed & Securities-Registered"]
+LEAD_VERTICAL_OPTIONS = [
+    "Education / 403(b)", "Medical", "Dental", "Veterinary", "Legal", "Nonprofits",
+    "Accounting / CPA", "Real estate", "Construction / home services",
+    "Women-owned businesses", "Technology", "Restaurants / hospitality",
+]
 DEFAULT = {
     "display_name": "Melissa Millan",
     "title": "Financial Professional",
@@ -91,6 +96,8 @@ DEFAULT = {
     "language": "English",
     "licensed_states": ["FL"],
     "registration_scope": "Life & Fixed Products Only",
+    "lead_verticals": ["Education / 403(b)", "Medical", "Dental", "Veterinary", "Legal", "Nonprofits"],
+    "lead_target_count": 25,
     "modules": MODULES.copy(),
     "bookmarks": [
         {"label": "Seminole County Chamber", "url": "https://business.seminolebusiness.org/events/"},
@@ -137,6 +144,17 @@ def validate_profile(data):
                 raise ValueError(f"{key} must be a list of text values.")
             p[key] = list(dict.fromkeys(x.strip()[:100] for x in data[key] if x.strip()))[:50]
     p["licensed_states"] = [x.upper() for x in p["licensed_states"] if x.upper() in STATES]
+    if "lead_verticals" in data:
+        if not isinstance(data["lead_verticals"], list) or not all(isinstance(x, str) for x in data["lead_verticals"]):
+            raise ValueError("lead_verticals must be a list of text values.")
+        chosen_v = [x for x in dict.fromkeys(data["lead_verticals"]) if x in LEAD_VERTICAL_OPTIONS]
+        p["lead_verticals"] = chosen_v or DEFAULT["lead_verticals"].copy()
+    if "lead_target_count" in data:
+        try:
+            tc = int(data["lead_target_count"])
+            p["lead_target_count"] = tc if tc in (15, 25, 40) else 25
+        except (TypeError, ValueError):
+            raise ValueError("lead_target_count must be 15, 25, or 40.")
     p["modules"] = [m for m in MODULES if m in p["modules"] or m in ("Command Center", "Customize My App")]
     if "bookmarks" in data:
         if not isinstance(data["bookmarks"], list):
