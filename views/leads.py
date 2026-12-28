@@ -8,6 +8,7 @@ import streamlit as st
 
 from core.common import *
 from core.search import *
+from core.scripts_pdf import build_scripts_pdf
 
 def lead_store():
     return store("leads",[])
@@ -73,6 +74,19 @@ def exports(leads,key):
     b.download_button("(b) Phone-Only Leads CSV",to_csv(phone_rows,SF_COLUMNS),f"phone_only_leads_{today():%Y%m%d}.csv","text/csv",key=key+"_phone",disabled=not phone,width="stretch")
     dossier=display_rows([l for group in groups.values() for l in group])
     c.download_button("(c) Lead Dossier / Outreach Prep CSV",to_csv(dossier),f"lead_dossier_{today():%Y%m%d}.csv","text/csv",key=key+"_dossier",disabled=not dossier,width="stretch")
+    pdf_bytes=build_scripts_pdf(p,leads)
+    d1,d2=st.columns(2)
+    d1.download_button(
+        "Download Email Templates & Scripts (PDF)",
+        pdf_bytes,
+        f"Email_Templates_and_Scripts_{today():%Y%m%d}.pdf",
+        "application/pdf",
+        key=key+"_scripts_pdf",
+        width="stretch",
+        type="primary",
+    )
+    if dossier:
+        d2.download_button("(c2) Full Research Dossier JSON",json.dumps(dossier,indent=2),f"lead_dossier_{today():%Y%m%d}.json","application/json",key=key+"_dossier_json",width="stretch")
 
 ALIASES={
  "first":["first","First Name","first_name"],
@@ -211,20 +225,33 @@ def render():
     st.write("Describe exactly who you want to find. The app searches public sources and returns named professionals for qualification.")
     if "lead_notice" in st.session_state:
         st.success(st.session_state.pop("lead_notice"))
-    examples=[f"veterinary clinic owners in {p['home_city']}", "family law partners in Sanford","403(b) educators in Seminole County","women-owned businesses in Heathrow"]
+    quick_prompts=[
+        ("Physicians & Dentists", f"Dentists and physicians in {p['home_city']} FL"),
+        ("University Faculty", "University faculty in Orlando FL"),
+        ("Law Firm Partners", f"Law firm partners in {p['home_city']} FL"),
+        ("Veterinary Owners", f"Veterinary clinic owners in {p['home_city']} FL"),
+        ("Nonprofit Leaders", "501(c)(3) nonprofit leaders in Orlando FL"),
+    ]
+    st.caption("Quick-fill a vertical prompt:")
+    qcols=st.columns(len(quick_prompts))
+    for col,(qlabel,qtext) in zip(qcols,quick_prompts):
+        if col.button(qlabel,key="qp_"+qlabel,width="stretch"):
+            st.session_state["last_prompt"]=qtext
+            st.rerun()
+
     with st.form("lead_search"):
-        prompt=st.text_area("What type of lead are you looking for?",value=st.session_state.get("last_prompt",""),placeholder="e.g., veterinary clinic owners in Lake Mary",height=90)
+        prompt=st.text_area("What type of lead are you looking for?",value=st.session_state.get("last_prompt",""),placeholder="e.g., dentists and physicians in Lake Mary FL",height=90)
         a,b,c=st.columns(3)
         vertical=a.selectbox("Vertical",list(VERTICALS))
         city=b.text_input("City or ZIP (optional)",placeholder="Uses your prompt or home city")
         states=p["licensed_states"] or ["FL"]
         state=c.selectbox("State",states,index=0)
-        a,b,c=st.columns(3)
+        a,b,c,d=st.columns(4)
         age=a.selectbox("Age-band preference",["Prioritize 45–55","No age preference","Prioritize 35–44","Prioritize 56–64","Prioritize 65+"])
         size=b.selectbox("Company size",["Any","1–10","11–50","51–200","201–500","500+"])
-        expand=c.checkbox("Include nearby cities",value=False)
+        target_count=c.selectbox("Target lead count",[15,25,40],index=1)
+        expand=d.checkbox("Include nearby cities",value=False)
         submitted=st.form_submit_button("Generate leads",type="primary",width="stretch")
-    st.caption("Try: "+" · ".join(examples))
     if submitted:
         if not prompt.strip() and vertical=="Any":
             st.warning("Enter a description or choose a vertical.")
@@ -236,8 +263,16 @@ def render():
             if chosen_city.isdigit():
                 match=next((c for c,v in CITIES.items() if chosen_city in v[3]),"")
                 chosen_city=match or chosen_city
-            with st.spinner("Searching public business and professional sources…"):
-                result=generate(prompt,p,dict(city=chosen_city,state=state,vertical=vertical,size=size,expand=expand))
+            with st.status("Running live multi-source lead generation…",expanded=True) as status_box:
+                def _on_progress(msg):
+                    status_box.write(msg)
+                result=generate(
+                    prompt,
+                    p,
+                    dict(city=chosen_city,state=state,vertical=vertical,size=size,expand=expand,target_count=target_count),
+                    progress_cb=_on_progress,
+                )
+                status_box.update(label="Lead generation complete",state="complete",expanded=False)
             # Keep explicit filters strict. Unknown values are retained only for review.
             filtered=[]
             for l in result["leads"]:
@@ -312,6 +347,13 @@ def render():
                         st.write(r["Outreach angle"])
                         if safe_url(r["Public Source URL"]):
                             st.link_button("View public source",r["Public Source URL"])
+    if groups["Verified email"]:
+        with st.expander(f"One-to-One Outreach Draft Starters ({len(groups['Verified email'])} verified-email leads)",expanded=False):
+            st.caption("Each draft is individualized, non-salesy, and uses formal Dr./Professor greetings where appropriate. Review and send one-to-one through approved New York Life channels.")
+            for vl in groups["Verified email"][:25]:
+                subj,body=outreach_draft_starter(vl,p)
+                st.markdown(f"**{vl['first']} {vl['last']}** — {vl['title']}, {vl['company']} (`{vl['email']}`)")
+                st.code(f"To: {vl['email']}\nSubject: {subj}\n\n{body}",language=None,wrap_lines=True)
     exports(shown,"leadgen")
     review_section()
 
@@ -395,4 +437,4 @@ def outreach():
         st.caption("Use the copy icon on the text below to copy the finished draft.")
         st.code(f"Subject: {subject}\n\n{body}",language=None,wrap_lines=True)
         st.download_button("Download draft",f"Subject: {subject}\n\n{body}","outreach_draft.txt",key="draft_download")
-    st.warning("Review and obtain any required New York Life approval before sending through approved channels. Respect opt-outs. Do not include client financial information or promise investment results.")
+    st.warning("Review and obtain any required New York Life approval before sending through approved channels. Respect opt-outs. Stay strictly within your active registration scope (" + p.get("registration_scope","Life & Fixed Products Only") + ") and never promise more than contractual guarantees.")

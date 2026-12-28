@@ -69,6 +69,8 @@ def render():
         radius = b.slider("Radius (miles)",1,100,int(p["radius"]))
         niches = st.text_area("Target markets / niches (one per line)",value="\n".join(p["niches"]),height=120)
         licensed = st.multiselect("States where you are licensed",STATES,default=p["licensed_states"],help="Only include states in which you currently hold the required licenses.")
+        reg_scope = st.selectbox("Registration & product scope",REGISTRATION_SCOPES,index=REGISTRATION_SCOPES.index(p.get("registration_scope","Life & Fixed Products Only")))
+        st.caption("All email templates, outreach scripts, and PDF exports automatically stay strictly within Life & Fixed Products (life insurance, fixed annuities, guaranteed lifetime income, and long-term care protection) until you switch this after passing your exams.")
         st.subheader("Outreach preferences")
         a,b = st.columns(2)
         tone = a.selectbox("Preferred outreach tone",TONES,index=TONES.index(p["tone"]))
@@ -91,7 +93,7 @@ def render():
             if theme != p["theme"] and accent.lower()==p["accent"].lower():
                 accent = THEMES[theme]["accent"]
             new = dict(p,display_name=name,title=title,subtitle=subtitle,theme=theme,accent=accent,home_city=city,radius=radius,
-                       niches=[x.strip() for x in niches.splitlines() if x.strip()],licensed_states=licensed,tone=tone,
+                       niches=[x.strip() for x in niches.splitlines() if x.strip()],licensed_states=licensed,registration_scope=reg_scope,tone=tone,
                        language=language,modules=modules,bookmarks=bookmarks)
             apply(new)
             st.session_state.custom_saved = True
